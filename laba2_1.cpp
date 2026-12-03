@@ -4,205 +4,224 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <memory>
 #include <chrono>
 #include <algorithm>
-#include <climits>
-#include <cstdlib>
-#include <cstdio>
-#include <ctime>
+#include <stdexcept>
 
-struct Source {
-    int x, y;
-    long long r, a;
+struct Pixel { int r = 0, g = 0, b = 0, priority = -1, id = -1; };
+
+struct Rect {
+    int x, y, w, h, r, g, b, priority, id;
+    bool winsOver(const Pixel& p) const {
+        return priority > p.priority || (priority == p.priority && id > p.id);
+    }
 };
 
-long long addSat(long long a, long long b) {
-    return a > LLONG_MAX - b ? LLONG_MAX : a + b;
-}
+class Image {
+public:
+    Image(int w, int h, const Pixel& bg) : w_(w), h_(h), px_(size_t(w) * h, bg) {}
+    int width() const { return w_; }
+    int height() const { return h_; }
+    Pixel& at(int x, int y) { return px_[size_t(y) * w_ + x]; }
+    const Pixel& at(int x, int y) const { return px_[size_t(y) * w_ + x]; }
+    void savePpm(const std::string& path) const {
+        std::ofstream out(path);
+        out << "P3\n" << w_ << " " << h_ << "\n255\n";
+        for (const auto& p : px_) out << p.r << " " << p.g << " " << p.b << "\n";
+    }
+private:
+    int w_, h_;
+    std::vector<Pixel> px_;
+};
 
-long long contrib(const Source& s, int x, int y) {
-    long long k = s.r + 1 - std::abs((long long)x - s.x) - std::abs((long long)y - s.y);
-    if (k <= 0) return 0;
-    return s.a > LLONG_MAX / k ? LLONG_MAX : s.a * k;
-}
+class RectLoader {
+public:
+    static std::vector<Rect> load(std::istream& in) {
+        std::vector<Rect> rects;
+        Rect r{};
+        while (in >> r.x >> r.y >> r.w >> r.h >> r.r >> r.g >> r.b >> r.priority) {
+            r.id = int(rects.size());
+            rects.push_back(r);
+        }
+        return rects;
+    }
+};
 
-std::string now() {
-    std::time_t t = std::time(0);
-    char b[32];
-    std::strftime(b, 32, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
-    return b;
-}
-
-struct Map {
-    int w, h;
-    std::vector<long long> cells;
-    std::vector<Source> sources;
-    std::mutex mtx;
-
-    Map(int width, int height) : w(width), h(height), cells((size_t)width * height, 0) {}
-
-    void addRange(int from, int to, bool sync) {
-        for (int i = from; i < to; i++) {
-            Source s = sources[i];
-            long long x1 = std::max(0LL, s.x - s.r);
-            long long x2 = std::min((long long)w - 1, s.x + s.r);
-            long long y1 = std::max(0LL, s.y - s.r);
-            long long y2 = std::min((long long)h - 1, s.y + s.r);
-
-            for (long long y = y1; y <= y2; y++) {
-                for (long long x = x1; x <= x2; x++) {
-                    long long v = contrib(s, (int)x, (int)y);
-                    size_t k = (size_t)(y * w + x);
-                    if (sync) mtx.lock();
-                    cells[k] = addSat(cells[k], v);
-                    if (sync) mtx.unlock();
-                }
+class Painter {
+public:
+    static void drawRect(Image& img, const Rect& rect, std::mutex* mtx) {
+        int y0 = std::max(0, rect.y), y1 = std::min(img.height(), rect.y + rect.h);
+        int x0 = std::max(0, rect.x), x1 = std::min(img.width(), rect.x + rect.w);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                auto apply = [&] {
+                    Pixel& p = img.at(x, y);
+                    if (rect.winsOver(p)) p = Pixel{rect.r, rect.g, rect.b, rect.priority, rect.id};
+                };
+                if (mtx) { std::lock_guard<std::mutex> lk(*mtx); apply(); }
+                else apply();
             }
-        }
-    }
-
-    void build(int mode, int threads) {
-        int n = (int)sources.size();
-        int parts = mode == 1 ? 1 : std::min(threads, std::max(n, 1));
-        auto start = std::chrono::steady_clock::now();
-        std::vector<std::thread> pool;
-
-        for (int i = 0; i < parts; i++) {
-            int from = (int)((long long)n * i / parts);
-            int to = (int)((long long)n * (i + 1) / parts);
-            if (parts == 1) addRange(from, to, false);
-            else pool.push_back(std::thread(&Map::addRange, this, from, to, mode == 3));
-        }
-        for (std::thread& t : pool) t.join();
-
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::cout << "потоков " << parts << ", вычисление мс " << ms << "\n";
     }
 };
 
-std::vector<long long> reference(const Map& m) {
-    std::vector<long long> out(m.cells.size(), 0);
-    for (int y = 0; y < m.h; y++) {
-        for (int x = 0; x < m.w; x++) {
-            long long sum = 0;
-            for (const Source& s : m.sources) sum = addSat(sum, contrib(s, x, y));
-            out[(size_t)y * m.w + x] = sum;
+class IRenderStrategy {
+public:
+    virtual ~IRenderStrategy() = default;
+    virtual void render(Image& img, const std::vector<Rect>& rects) = 0;
+    virtual std::vector<int> perThreadCounts() const { return {}; }
+    virtual std::string name() const = 0;
+};
+
+class SequentialStrategy : public IRenderStrategy {
+public:
+    void render(Image& img, const std::vector<Rect>& rects) override {
+        for (const auto& r : rects) Painter::drawRect(img, r, nullptr);
+    }
+    std::string name() const override { return "sequential"; }
+};
+
+class ParallelStrategy : public IRenderStrategy {
+public:
+    ParallelStrategy(int threads, bool useMutex)
+        : threads_(threads), mtx_(useMutex ? std::make_unique<std::mutex>() : nullptr) {}
+    void render(Image& img, const std::vector<Rect>& rects) override {
+        done_.assign(threads_, 0);
+        std::vector<std::thread> pool;
+        for (int i = 0; i < threads_; ++i)
+            pool.emplace_back([&, i] {
+                for (size_t j = i; j < rects.size(); j += threads_) {
+                    Painter::drawRect(img, rects[j], mtx_.get());
+                    ++done_[i];
+                }
+            });
+        for (auto& t : pool) t.join();
+    }
+    std::vector<int> perThreadCounts() const override { return done_; }
+    std::string name() const override { return mtx_ ? "parallel+mutex" : "parallel"; }
+private:
+    int threads_;
+    std::unique_ptr<std::mutex> mtx_;
+    std::vector<int> done_;
+};
+
+class ILogger {
+public:
+    virtual ~ILogger() = default;
+    virtual void start(long long ms) = 0;
+    virtual void config(const std::string& mode, int threads) = 0;
+    virtual void rects(size_t n) = 0;
+    virtual void perThread(const std::vector<int>& c) = 0;
+    virtual void pixel(int x, int y, const Pixel& p) = 0;
+    virtual void finish(long long endMs, long long diffMs, const std::string& result) = 0;
+    virtual void note(const std::string& msg) = 0;
+};
+
+class ConsoleLogger : public ILogger {
+public:
+    void start(long long ms) override { std::cout << "start=" << ms << "\n"; }
+    void config(const std::string& mode, int threads) override { std::cout << "mode=" << mode << " threads=" << threads << "\n"; }
+    void rects(size_t n) override { std::cout << "rects=" << n << "\n"; }
+    void perThread(const std::vector<int>& c) override {
+        for (size_t i = 0; i < c.size(); ++i) std::cout << "thread " << i << ": " << c[i] << " rects\n";
+    }
+    void pixel(int x, int y, const Pixel& p) override {
+        std::cout << "pixel=" << x << "," << y << " rgb=" << p.r << " " << p.g << " " << p.b
+                  << " prio=" << p.priority << " id=" << p.id << "\n";
+    }
+    void finish(long long endMs, long long diffMs, const std::string& result) override {
+        std::cout << "end=" << endMs << "\ndiff=" << diffMs << "ms\nresult=" << result << "\n";
+    }
+    void note(const std::string& msg) override { std::cout << msg << "\n"; }
+};
+
+struct Options {
+    int w, h, threads, mode;
+    Pixel bg;
+    std::string rectFile, outFile;
+    int qx = -1, qy = -1;
+    static Options parse(int argc, char** argv) {
+        if (argc < 10) throw std::invalid_argument("usage: app W H bgR bgG bgB threads rects out mode [qx qy]");
+        Options o;
+        o.w = std::stoi(argv[1]); o.h = std::stoi(argv[2]);
+        o.bg = Pixel{std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]), -1, -1};
+        o.threads = std::stoi(argv[6]);
+        o.rectFile = argv[7]; o.outFile = argv[8];
+        o.mode = std::stoi(argv[9]);
+        if (argc >= 12) { o.qx = std::stoi(argv[10]); o.qy = std::stoi(argv[11]); }
+        if (o.w <= 0 || o.h <= 0 || o.threads < 1) throw std::invalid_argument("invalid arguments");
+        return o;
+    }
+};
+
+struct Stopwatch {
+    std::chrono::high_resolution_clock::time_point t0, t1;
+    void start() { t0 = std::chrono::high_resolution_clock::now(); }
+    void stop() { t1 = std::chrono::high_resolution_clock::now(); }
+    long long startMs() const { return ms(t0); }
+    long long endMs() const { return ms(t1); }
+    long long diffMs() const { return std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(); }
+    static long long ms(std::chrono::high_resolution_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+    }
+};
+
+class RenderSelfTest {
+public:
+    static bool run() {
+        Image img(2, 2, Pixel{0, 0, 0, -1, -1});
+        Rect a{0, 0, 2, 2, 1, 1, 1, 5, 0};
+        Rect b{1, 1, 2, 2, 2, 2, 2, 5, 1};
+        SequentialStrategy().render(img, {a, b});
+        return img.at(0, 0).r == 1 && img.at(1, 0).r == 1 &&
+               img.at(0, 1).r == 1 && img.at(1, 1).r == 2;
+    }
+};
+
+class CompositorApp {
+public:
+    CompositorApp(const Options& o, ILogger& log) : o_(o), log_(log) {}
+    int run() {
+        Stopwatch sw; sw.start();
+        log_.start(sw.startMs());
+        auto strategy = makeStrategy();
+        log_.config(strategy->name(), o_.mode == 0 ? 1 : o_.threads);
+        Image img(o_.w, o_.h, o_.bg);
+        std::ifstream in(o_.rectFile);
+        auto rects = RectLoader::load(in);
+        log_.rects(rects.size());
+        strategy->render(img, rects);
+        log_.perThread(strategy->perThreadCounts());
+        img.savePpm(o_.outFile);
+        if (o_.qx >= 0) {
+            if (o_.qx < img.width() && o_.qy < img.height()) log_.pixel(o_.qx, o_.qy, img.at(o_.qx, o_.qy));
+            else log_.note("pixel=out of range");
+        }
+        sw.stop();
+        log_.finish(sw.endMs(), sw.diffMs(), o_.outFile + " " + std::to_string(o_.w) + "x" + std::to_string(o_.h));
+        return 0;
+    }
+private:
+    std::unique_ptr<IRenderStrategy> makeStrategy() const {
+        switch (o_.mode) {
+            case 0: return std::make_unique<SequentialStrategy>();
+            case 1: return std::make_unique<ParallelStrategy>(o_.threads, false);
+            case 2: return std::make_unique<ParallelStrategy>(o_.threads, true);
+            default: throw std::invalid_argument("mode");
         }
     }
-    return out;
-}
-
-void save(const Map& m, long long mx, const std::string& matrixPath, const std::string& ppmPath) {
-    std::ofstream t(matrixPath);
-    for (int y = 0; y < m.h; y++) {
-        for (int x = 0; x < m.w; x++) t << m.cells[(size_t)y * m.w + x] << " ";
-        t << "\n";
-    }
-
-    std::ofstream p(ppmPath, std::ios::binary);
-    p << "P6\n" << m.w << " " << m.h << "\n255\n";
-    for (long long v : m.cells) {
-        char rgb[3] = {(char)(mx > 0 ? 255.0 * v / mx : 0), 0, 0};
-        p.write(rgb, 3);
-    }
-}
-
-int failed = 0;
-
-void check(bool ok, const std::string& name) {
-    if (!ok) {
-        failed++;
-        std::cout << "FAIL " << name << "\n";
-    }
-}
-
-void tests() {
-    Source s{2, 2, 2, 10};
-    check(contrib(s, 2, 2) == 30 && contrib(s, 4, 2) == 10 && contrib(s, 5, 2) == 0, "формула вклада");
-    check(contrib(s, 3, 3) == 10, "манхэттенское расстояние");
-    check(addSat(LLONG_MAX - 5, 10) == LLONG_MAX, "насыщение суммы");
-    check(contrib(Source{0, 0, 1000000000, 1000000000000000000LL}, 0, 0) == LLONG_MAX, "насыщение произведения");
-
-    Map m(20, 15);
-    m.sources = {{5, 5, 4, 10}, {8, 6, 6, 7}, {-3, -3, 5, 20}, {100, 100, 2, 50}};
-    std::vector<long long> ref = reference(m);
-
-    for (int threads : {1, 2, 4, 7}) {
-        Map a(20, 15), b(20, 15);
-        a.sources = m.sources;
-        b.sources = m.sources;
-        a.build(1, threads);
-        b.build(3, threads);
-        check(a.cells == ref && b.cells == ref, "режимы 1 и 3 равны эталону");
-    }
-
-    Map empty(5, 5);
-    empty.build(3, 4);
-    check(empty.cells == std::vector<long long>(25, 0), "без источников нули");
-
-    Map pic(2, 2);
-    pic.cells = {10, 5, 0, 10};
-    save(pic, 10, "t.txt", "t.ppm");
-    std::ifstream f("t.ppm", std::ios::binary);
-    std::string head(11, ' ');
-    char rgb[3];
-    f.read(&head[0], 11);
-    f.read(rgb, 3);
-    f.close();
-    check(head == "P6\n2 2\n255\n" && (unsigned char)rgb[0] == 255 && rgb[1] == 0, "PPM и цвет");
-    std::remove("t.txt");
-    std::remove("t.ppm");
-}
+    const Options& o_;
+    ILogger& log_;
+};
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string(argv[1]) == "test") {
-        tests();
-        std::cout << (failed ? "есть ошибки\n" : "все тесты пройдены\n");
-        return failed ? 1 : 0;
-    }
-    if (argc < 9 || (argc - 9) % 4 != 0) {
-        std::cout << "lab1 режим потоки w h qx qy матрица карта [sx sy R A ...]\n";
+    try {
+        Options o = Options::parse(argc, argv);
+        ConsoleLogger log;
+        if (o.mode == 9) { log.note(RenderSelfTest::run() ? "SELFTEST OK" : "SELFTEST FAIL"); return 0; }
+        return CompositorApp(o, log).run();
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
         return 1;
     }
-
-    int mode = atoi(argv[1]), threads = atoi(argv[2]);
-    int w = atoi(argv[3]), h = atoi(argv[4]);
-    if (mode < 1 || mode > 3 || threads < 1 || threads > 64 || w < 1 || h < 1) return 1;
-
-    auto start = std::chrono::steady_clock::now();
-    std::cout << "начало " << now() << ", режим " << mode << "\n";
-
-    Map m(w, h);
-    for (int i = 9; i < argc; i += 4) {
-        Source s{atoi(argv[i]), atoi(argv[i + 1]), atoll(argv[i + 2]), atoll(argv[i + 3])};
-        if (s.r < 0 || s.a < 0 || s.r > 1000000000LL || s.a > 1000000000000000000LL) return 1;
-        m.sources.push_back(s);
-    }
-    m.build(mode, threads);
-
-    long long mn = m.cells[0], mx = m.cells[0];
-    for (long long v : m.cells) {
-        mn = std::min(mn, v);
-        mx = std::max(mx, v);
-    }
-    std::cout << "минимум " << mn << ", максимум " << mx << "\n";
-
-    int qx = atoi(argv[5]), qy = atoi(argv[6]);
-    if (qx >= 0 && qx < w && qy >= 0 && qy < h) {
-        std::cout << "клетка (" << qx << "," << qy << ") = " << m.cells[(size_t)qy * w + qx] << "\n";
-    }
-
-    save(m, mx, argv[7], argv[8]);
-    std::cout << "сохранено: " << argv[7] << " и " << argv[8] << "\n";
-
-    if (m.cells.size() * (m.sources.size() + 1) <= 200000000ULL) {
-        std::vector<long long> ref = reference(m);
-        int diff = 0;
-        for (size_t i = 0; i < m.cells.size(); i++) if (m.cells[i] != ref[i]) diff++;
-        std::cout << "отличие от эталона, клеток: " << diff << "\n";
-    }
-
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    std::cout << "конец " << now() << ", всего мс " << ms << "\n";
-    return 0;
 }
