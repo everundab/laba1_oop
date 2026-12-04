@@ -4,7 +4,6 @@
 #include <vector>
 #include <string>
 #include <chrono>
-#include <memory>
 #include <stdexcept>
 #include <boost/asio.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
